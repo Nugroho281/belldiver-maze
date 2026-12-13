@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>BELLDIVER — The Flooded Bell Maze</title>
+<style>
+  html,body{margin:0;padding:0;background:#04121d;height:100%;overflow:hidden;font-family:Georgia,'Times New Roman',serif;color:#e8f4f8}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 40% 30%,#0a2e42 0%,#04121d 70%)}
+  canvas{display:block;touch-action:none;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.65)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   BELLDIVER — The Flooded Bell Maze
+   A seeded procedural maze expedition. Ring 3 sunken bells,
+   steal the brass key, open the locked gate and reach the
+   marked exit before the floodwater swallows the level.
+   5 levels, fog of war, a minimap that fills as you explore,
+   spikes, torches, timer + step counter + score, keyboard,
+   swipe, on-screen d-pad and tap-to-step touch controls.
+   ============================================================ */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=720;
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot')||'';
+const BASE_SEED=parseInt(params.get('seed')||'1',10)||1;
+
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const key2=(x,y)=>x+','+y;
+
+/* ---------- audio: tiny WebAudio chimes, no assets ---------- */
+let AC=null, muted=false;
+function beep(f,d,type,g){ if(muted) return; try{
+  AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(), gn=AC.createGain();
+  o.type=type||'sine'; o.frequency.value=f;
+  gn.gain.setValueAtTime(g||0.08,AC.currentTime);
+  gn.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+(d||0.15));
+  o.connect(gn).connect(AC.destination); o.start(); o.stop(AC.currentTime+(d||0.15));
+}catch(e){} }
+const sStep=()=>beep(180+Math.random()*40,0.05,'triangle',0.02);
+const sBell=()=>{beep(880,0.5,'sine',0.10);setTimeout(()=>beep(1318,0.6,'sine',0.08),90)};
+const sKey=()=>{beep(1567,0.18,'square',0.04);setTimeout(()=>beep(2093,0.25,'square',0.04),110)};
+const sDoor=()=>beep(392,0.35,'sawtooth',0.05);
+const sHurt=()=>beep(140,0.25,'sawtooth',0.09);
+const sWin=()=>[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.4,'triangle',0.09),i*130));
+const sLose=()=>[392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,0.45,'triangle',0.09),i*160));
+
+/* ---------- maze generation (recursive backtracker) ---------- */
+function genMaze(size,rng){
+  const g=[]; for(let y=0;y<size;y++){g.push(new Array(size).fill(1))}
+  const stack=[[1,1]]; g[1][1]=0;
+  const dirs=[[2,0],[-2,0],[0,2],[0,-2]];
+  while(stack.length){
+    const [x,y]=stack[stack.length-1];
+    const opts=dirs.filter(([dx,dy])=>{const nx=x+dx,ny=y+dy;return nx>0&&ny>0&&nx<size-1&&ny<size-1&&g[ny][nx]===1});
+    if(!opts.length){stack.pop();continue}
+    const [dx,dy]=opts[Math.floor(rng()*opts.length)];
+    g[y+dy/2][x+dx/2]=0; g[y+dy][x+dx]=0; stack.push([x+dx,y+dy]);
+  }
+  // braid: knock out a few walls so there are loops to escape through
+  for(let i=0;i<size;i++){
+    const x=1+Math.floor(rng()*(size-2)), y=1+Math.floor(rng()*(size-2));
+    if(g[y][x]===1 && ((g[y][x-1]===0&&g[y][x+1]===0)||(g[y-1][x]===0&&g[y+1][x]===0))) g[y][x]=0;
+  }
+  return g;
+}
+function bfs(g,sx,sy,blocked){
+  const size=g.length, dist={}, prev={}, q=[[sx,sy]];
+  dist[key2(sx,sy)]=0;
+  while(q.length){
+    const [x,y]=q.shift();
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy,k=key2(nx,ny);
+      if(nx<0||ny<0||nx>=size||ny>=size||g[ny][nx]===1||dist[k]!==undefined) continue;
+      if(blocked&&blocked.has(k)) continue;
+      dist[k]=dist[key2(x,y)]+1; prev[k]=key2(x,y); q.push([nx,ny]);
+    }
+  }
+  return {dist,prev};
+}
+function pathTo(prev,sx,sy,tx,ty){
+  const path=[]; let k=key2(tx,ty);
+  if(k!==key2(sx,sy)&&!prev[k]) return path;
+  while(k){const [x,y]=k.split(',').map(Number);path.unshift([x,y]);if(x===sx&&y===sy)break;k=prev[k]}
+  return path;
+}
+
+/* ---------- game state ---------- */
+const LEVELS=[
+  {size:15,time:110,name:'The Drowned Chapel'},
+  {size:17,time:125,name:'Cistern of Echoes'},
+  {size:19,time:140,name:'The Sunken Arcade'},
+  {size:21,time:155,name:'Vault of the Third Bell'},
+  {size:23,time:175,name:'The Flooded Throne'}
+];
+let state='title';           // title | play | levelwin | gameover | victory
+let level=0, score=0, totalSteps=0, totalTime=0, bellsTotal=0;
+let maze,size,px,py,rx,ry,exitX,exitY,bells,keyPos,doorPos,doorOpen,hasKey;
+let spikes,torches,explored,timeLeft,steps,hp,torchTimer,hurtCd,animT,msg,msgT,waterPulse;
+let particles=[];
+
+function loadLevel(lv,seed){
+  const L=LEVELS[lv], rng=mulberry32(seed*1000+lv*77+13);
+  size=L.size; maze=genMaze(size,rng);
+  px=1; py=1; rx=1; ry=1; exitX=size-2; exitY=size-2;
+  const {dist,prev}=bfs(maze,1,1,null);
+  const sol=pathTo(prev,1,1,exitX,exitY);
+  // locked gate sits on the solution path; key hides in a far branch before it
+  const doorCell=sol[Math.floor(sol.length*0.62)]||[exitX-1,exitY];
+  doorPos={x:doorCell[0],y:doorCell[1]}; doorOpen=false; hasKey=false;
+  const blocked=new Set([key2(doorPos.x,doorPos.y)]);
+  const before=bfs(maze,1,1,blocked).dist;
+  const floorCells=[];
+  for(let y=1;y<size-1;y++)for(let x=1;x<size-1;x++)
+    if(maze[y][x]===0&&!(x===1&&y===1)&&!(x===exitX&&y===exitY)&&!(x===doorPos.x&&y===doorPos.y)) floorCells.push([x,y]);
+  const far=floorCells.filter(([x,y])=>before[key2(x,y)]!==undefined)
+    .sort((a,b)=>(before[key2(b[0],b[1])]||0)-(before[key2(a[0],a[1])]||0));
+  const keyCell=far[Math.floor(rng()*Math.max(1,Math.floor(far.length*0.25)))]||far[0]||[1,3];
+  keyPos={x:keyCell[0],y:keyCell[1]};
+  // 3 bells in far corners of the maze, spread apart
+  const byDist=floorCells.slice().sort((a,b)=>(dist[key2(b[0],b[1])]||0)-(dist[key2(a[0],a[1])]||0));
+  bells=[]; const used=new Set([key2(keyPos.x,keyPos.y)]);
+  for(const [x,y] of byDist){
+    if(bells.length>=3) break;
+    if(used.has(key2(x,y))) continue;
+    if(bells.some(b=>Math.abs(b.x-x)+Math.abs(b.y-y)<size*0.45)) continue;
+    bells.push({x,y,rung:false}); used.add(key2(x,y));
+  }
+  while(bells.length<3){const c=byDist[bells.length*7%byDist.length];bells.push({x:c[0],y:c[1],rung:false})}
+  // spikes + torches on random floor cells
+  const shuffled=floorCells.slice().sort(()=>rng()-0.5);
+  spikes=new Set(); torches=new Set();
+  for(const [x,y] of shuffled){
+    const k=key2(x,y);
+    if(used.has(k)||(dist[k]||0)<6) continue;
+    if(spikes.size<3+lv*2){spikes.add(k);used.add(k)}
+    else if(torches.size<3){torches.add(k);used.add(k)}
+    if(spikes.size>=3+lv*2&&torches.size>=3) break;
+  }
+  explored=new Set(); timeLeft=L.time; steps=0; hp=3; torchTimer=0; hurtCd=0;
+  animT=0; msg='Ring 3 bells, find the key, reach the exit!'; msgT=4; particles=[];
+  reveal();
+}
+function reveal(){
+  const r=torchTimer>0?7:4;
+  for(let y=py-r;y<=py+r;y++)for(let x=px-r;x<=px+r;x++){
+    if(x<0||y<0||x>=size||y>=size) continue;
+    if(Math.abs(x-px)+Math.abs(y-py)<=r+1) explored.add(key2(x,y));
+  }
+}
+function startRun(){ level=0;score=0;totalSteps=0;totalTime=0;bellsTotal=0;loadLevel(0,BASE_SEED);state='play'; }
+function say(t){msg=t;msgT=3.2}
+function burst(x,y,color,n){for(let i=0;i<(n||18);i++){const a=Math.random()*Math.PI*2,s=30+Math.random()*90;
+  particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-30,life:0.7+Math.random()*0.5,color})}}
+
+function tryMove(dx,dy){
+  if(state!=='play') return;
+  const nx=px+dx, ny=py+dy;
+  if(nx<0||ny<0||nx>=size||ny>=size||maze[ny][nx]===1){beep(90,0.06,'square',0.03);return}
+  if(nx===doorPos.x&&ny===doorPos.y&&!doorOpen){
+    if(hasKey){doorOpen=true;sDoor();say('The brass key turns — gate open!');burst(nx,ny,'#ffd76a',22)}
+    else{say('Locked gate. You need the brass key.');beep(120,0.15,'square',0.05);return}
+  }
+  px=nx; py=ny; steps++; totalSteps++; sStep(); reveal();
+  const k=key2(px,py);
+  for(const b of bells) if(!b.rung&&b.x===px&&b.y===py){
+    b.rung=true; bellsTotal++; score+=250; sBell(); burst(px,py,'#ffe9a3',30);
+    const left=bells.filter(z=>!z.rung).length;
+    say(left?('Bell rung! '+left+' to go. +250'):'All 3 bells rung — the exit gate glows!');
+  }
+  if(!hasKey&&keyPos.x===px&&keyPos.y===py){hasKey=true;score+=100;sKey();say('Brass key taken. +100');burst(px,py,'#ffd76a',16)}
+  if(torches.has(k)){torches.delete(k);torchTimer=20;score+=25;say('Torch lit — wider light for 20s.');burst(px,py,'#ffb347',16)}
+  if(spikes.has(k)&&hurtCd<=0){
+    hp--; hurtCd=1.2; sHurt(); burst(px,py,'#ff6b6b',20);
+    say(hp>0?('Spikes! '+hp+' hearts left.'):'The spikes claim another diver…');
+    if(hp<=0){state='gameover';sLose();return}
+  }
+  if(px===exitX&&py===exitY){
+    const rung=bells.filter(b=>b.rung).length;
+    if(rung<3){say('The exit seal holds: ring all 3 bells first ('+rung+'/3).');return}
+    const bonus=Math.round(timeLeft)*5+Math.max(0,600-steps*2);
+    score+=500+bonus; totalTime+=LEVELS[level].time-timeLeft; sWin();
+    if(level>=LEVELS.length-1){state='victory'}
+    else{state='levelwin'}
+  }
+}
+
+/* ---------- update ---------- */
+let lastTs=0;
+function update(ts){
+  const dt=Math.min(0.05,(ts-lastTs)/1000||0); lastTs=ts;
+  animT+=dt; waterPulse+=dt;
+  rx+=(px-rx)*Math.min(1,dt*14); ry+=(py-ry)*Math.min(1,dt*14);
+  if(msgT>0)msgT-=dt;
+  if(hurtCd>0)hurtCd-=dt;
+  if(torchTimer>0){torchTimer-=dt; if(Math.random()<0.3)reveal()}
+  for(const p of particles){p.x+=p.vx*dt/40;p.y+=p.vy*dt/40;p.vy+=160*dt;p.life-=dt}
+  particles=particles.filter(p=>p.life>0);
+  if(state==='play'&&!SHOT){
+    timeLeft-=dt;
+    if(timeLeft<=0){timeLeft=0;state='gameover';sLose();say('The flood took the maze.')}
+  }
+  draw();
+  requestAnimationFrame(update);
+}
+waterPulse=0;
+
+/* ---------- drawing ---------- */
+const MX=36,MY=36,MS=648;            // maze viewport
+const PX0=716;                        // side panel x
+function cellSize(){return MS/size}
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  const bg=ctx.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,'#0a2e42');bg.addColorStop(1,'#04121d');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+  drawMaze(); drawPanel();
+  if(state==='title')drawTitle();
+  if(state==='levelwin')drawBanner('LEVEL CLEAR!',LEVELS[level].name+' drained. Score '+score,'Press ENTER / tap to dive deeper');
+  if(state==='gameover')drawBanner('THE FLOOD WINS','You reached level '+(level+1)+' · Score '+score+' · Bells '+bellsTotal,'Press ENTER / tap to dive again');
+  if(state==='victory')drawBanner('ALL BELLS RUNG!','Final score '+score+' · Steps '+totalSteps+' · Time '+Math.round(totalTime)+'s','Press ENTER / tap to play again');
+}
+function drawMaze(){
+  const cs=cellSize();
+  ctx.save();
+  ctx.fillStyle='#06202f';roundRect(MX-8,MY-8,MS+16,MS+16,14);ctx.fill();
+  ctx.strokeStyle='rgba(127,212,255,.35)';ctx.lineWidth=2;roundRect(MX-8,MY-8,MS+16,MS+16,14);ctx.stroke();
+  const viewR=torchTimer>0?7:4;
+  for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+    const sx=MX+x*cs, sy=MY+y*cs, k=key2(x,y);
+    const seen=explored.has(k);
+    const d=Math.hypot(x-rx,y-ry);
+    const lit=clamp(1-d/(viewR+1.5),0,1);
+    if(!seen){ctx.fillStyle='#03101a';ctx.fillRect(sx,sy,cs+0.5,cs+0.5);continue}
+    if(maze[y][x]===1){
+      const g=ctx.createLinearGradient(sx,sy,sx,sy+cs);
+      const base=state==='title'?0.85:(0.25+0.75*lit);
+      g.addColorStop(0,'rgba(96,150,185,'+base+')');g.addColorStop(1,'rgba(38,80,110,'+base+')');
+      ctx.fillStyle=g;ctx.fillRect(sx,sy,cs+0.5,cs+0.5);
+      ctx.fillStyle='rgba(210,240,255,'+(0.30*base)+')';ctx.fillRect(sx,sy,cs,Math.max(2,cs*0.14));
+    }else{
+      const base=state==='title'?0.95:(0.35+0.65*lit);
+      ctx.fillStyle='rgba(13,46,68,'+base+')';ctx.fillRect(sx,sy,cs+0.5,cs+0.5);
+      ctx.strokeStyle='rgba(127,212,255,'+(0.10*base)+')';ctx.lineWidth=1;
+      ctx.strokeRect(sx+0.5,sy+0.5,cs-1,cs-1);
+    }
+  }
+  // rising floodwater tint from the bottom of the maze
+  const frac=clamp(1-timeLeft/LEVELS[level].time,0,1);
+  const wh=MS*frac*0.85, wy=MY+MS-wh+Math.sin(waterPulse*2)*3;
+  const wg=ctx.createLinearGradient(0,wy,0,MY+MS);
+  wg.addColorStop(0,'rgba(38,150,210,0.10)');wg.addColorStop(1,'rgba(20,110,190,0.42)');
+  ctx.fillStyle=wg;ctx.fillRect(MX,wy,MS,MY+MS-wy);
+  ctx.fillStyle='rgba(160,225,255,0.55)';ctx.fillRect(MX,wy,MS,2);
+  // exit gate (marked, glowing)
+  drawExit(cs);
+  // door, key, bells, spikes, torches
+  if(explored.has(key2(doorPos.x,doorPos.y))) drawDoor(cs);
+  if(!hasKey&&explored.has(key2(keyPos.x,keyPos.y))) drawKey(cs);
+  for(const b of bells) if(explored.has(key2(b.x,b.y))||state==='title') drawBell(cs,b);
+  for(const k of spikes){const [x,y]=k.split(',').map(Number);if(explored.has(k))drawSpikes(cs,x,y)}
+  for(const k of torches){const [x,y]=k.split(',').map(Number);if(explored.has(k))drawTorch(cs,x,y)}
+  // lantern glow + player
+  const cx=MX+(rx+0.5)*cs, cy=MY+(ry+0.5)*cs;
+  const glow=ctx.createRadialGradient(cx,cy,4,cx,cy,cs*(viewR+0.6));
+  glow.addColorStop(0,'rgba(255,214,130,0.30)');glow.addColorStop(1,'rgba(255,214,130,0)');
+  ctx.fillStyle=glow;ctx.fillRect(MX,MY,MS,MS);
+  drawDiver(cx,cy,cs);
+  for(const p of particles){
+    ctx.fillStyle=p.color;ctx.globalAlpha=clamp(p.life,0,1);
+    ctx.beginPath();ctx.arc(MX+(p.x+0.5)*cs,MY+(p.y+0.5)*cs,3,0,7);ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  ctx.restore();
+}
+function roundRect(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath()}
+function drawExit(cs){
+  const x=MX+exitX*cs,y=MY+exitY*cs,rung=bells.filter(b=>b.rung).length;
+  const open=rung>=3, pulse=0.6+0.4*Math.sin(animT*4);
+  ctx.fillStyle=open?('rgba(80,255,170,'+(0.35+0.3*pulse)+')'):'rgba(255,190,80,0.30)';
+  ctx.fillRect(x+2,y+2,cs-4,cs-4);
+  ctx.strokeStyle=open?'#5fffc0':'#ffbe50';ctx.lineWidth=3;ctx.strokeRect(x+3,y+3,cs-6,cs-6);
+  ctx.fillStyle='#eafff2';ctx.font='bold '+Math.max(11,cs*0.34)+'px Georgia';ctx.textAlign='center';
+  ctx.fillText('EXIT',x+cs/2,y+cs/2+cs*0.13);
+  // marker arrow so the exit reads at a glance
+  ctx.fillStyle=open?'#5fffc0':'#ffbe50';
+  ctx.beginPath();ctx.moveTo(x+cs/2,y-4);ctx.lineTo(x+cs/2-7,y-16);ctx.lineTo(x+cs/2+7,y-16);ctx.closePath();ctx.fill();
+}
+function drawDoor(cs){
+  const x=MX+doorPos.x*cs,y=MY+doorPos.y*cs;
+  ctx.fillStyle=doorOpen?'rgba(120,90,50,0.35)':'#7a4a21';ctx.fillRect(x+3,y+2,cs-6,cs-4);
+  ctx.strokeStyle='#3d2408';ctx.lineWidth=2;ctx.strokeRect(x+3,y+2,cs-6,cs-4);
+  if(!doorOpen){ctx.fillStyle='#ffd76a';ctx.beginPath();ctx.arc(x+cs/2,y+cs/2,cs*0.16,0,7);ctx.fill();
+    ctx.fillStyle='#3d2408';ctx.fillRect(x+cs/2-2,y+cs/2,4,cs*0.2)}
+}
+function drawKey(cs){
+  const x=MX+(keyPos.x+0.5)*cs,y=MY+(keyPos.y+0.5)*cs+Math.sin(animT*3)*2;
+  ctx.strokeStyle='#ffd76a';ctx.lineWidth=Math.max(3,cs*0.09);
+  ctx.beginPath();ctx.arc(x-cs*0.14,y,cs*0.16,0,7);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+cs*0.3,y);ctx.moveTo(x+cs*0.2,y);ctx.lineTo(x+cs*0.2,y+cs*0.16);
+  ctx.moveTo(x+cs*0.3,y);ctx.lineTo(x+cs*0.3,y+cs*0.2);ctx.stroke();
+}
+function drawBell(cs,b){
+  const x=MX+(b.x+0.5)*cs,y=MY+(b.y+0.5)*cs;
+  const pulse=b.rung?0:0.5+0.5*Math.sin(animT*3+b.x);
+  if(!b.rung){const g=ctx.createRadialGradient(x,y,2,x,y,cs*0.9);
+    g.addColorStop(0,'rgba(255,215,106,'+(0.35+0.25*pulse)+')');g.addColorStop(1,'rgba(255,215,106,0)');
+    ctx.fillStyle=g;ctx.fillRect(x-cs,y-cs,cs*2,cs*2)}
+  ctx.fillStyle=b.rung?'#8fa8b5':'#ffd76a';
+  ctx.beginPath();ctx.arc(x,y-cs*0.05,cs*0.26,Math.PI,0);
+  ctx.lineTo(x+cs*0.34,y+cs*0.22);ctx.lineTo(x-cs*0.34,y+cs*0.22);ctx.closePath();ctx.fill();
+  ctx.beginPath();ctx.arc(x,y+cs*0.3,cs*0.09,0,7);ctx.fill();
+  ctx.fillRect(x-2,y-cs*0.42,4,cs*0.14);
+  if(b.rung){ctx.strokeStyle='#5fffc0';ctx.lineWidth=3;ctx.beginPath();
+    ctx.moveTo(x-cs*0.18,y);ctx.lineTo(x-cs*0.04,y+cs*0.16);ctx.lineTo(x+cs*0.22,y-cs*0.2);ctx.stroke()}
+}
+function drawSpikes(cs,x,y){
+  const sx=MX+x*cs,sy=MY+y*cs;ctx.fillStyle='#cfd8de';
+  for(let i=0;i<3;i++){const bx=sx+cs*(0.18+i*0.32);
+    ctx.beginPath();ctx.moveTo(bx,sy+cs*0.85);ctx.lineTo(bx+cs*0.11,sy+cs*0.3);ctx.lineTo(bx+cs*0.22,sy+cs*0.85);ctx.closePath();ctx.fill()}
+}
+function drawTorch(cs,x,y){
+  const cx=MX+(x+0.5)*cs,cy=MY+(y+0.5)*cs;
+  ctx.fillStyle='#7a4a21';ctx.fillRect(cx-2,cy,4,cs*0.34);
+  const f=1+Math.sin(animT*9+x*3)*0.15;
+  ctx.fillStyle='#ffb347';ctx.beginPath();ctx.ellipse(cx,cy-cs*0.14,cs*0.13*f,cs*0.24*f,0,0,7);ctx.fill();
+  ctx.fillStyle='#ffe9a3';ctx.beginPath();ctx.ellipse(cx,cy-cs*0.1,cs*0.07,cs*0.14,0,0,7);ctx.fill();
+}
+function drawDiver(cx,cy,cs){
+  const bob=Math.sin(animT*5)*cs*0.03;
+  ctx.fillStyle='rgba(0,0,0,0.35)';ctx.beginPath();ctx.ellipse(cx,cy+cs*0.34,cs*0.3,cs*0.1,0,0,7);ctx.fill();
+  ctx.fillStyle=hurtCd>0&&Math.floor(animT*10)%2?'#ff8a8a':'#ffb347';
+  ctx.beginPath();ctx.arc(cx,cy+bob,cs*0.3,0,7);ctx.fill();                 // brass helmet
+  ctx.fillStyle='#0a2e42';ctx.beginPath();ctx.arc(cx,cy+bob,cs*0.19,0,7);ctx.fill(); // porthole
+  ctx.fillStyle='#bfe9ff';ctx.beginPath();ctx.arc(cx-cs*0.06,cy-cs*0.06+bob,cs*0.07,0,7);ctx.fill();
+  ctx.strokeStyle='#8a5a1d';ctx.lineWidth=3;ctx.beginPath();ctx.arc(cx,cy+bob,cs*0.3,0,7);ctx.stroke();
+  ctx.fillStyle='#ffe9a3';ctx.beginPath();ctx.arc(cx+cs*0.34,cy+cs*0.18+bob,cs*0.09,0,7);ctx.fill(); // lantern
+}
+function drawPanel(){
+  const x=PX0;let y=44;
+  ctx.textAlign='left';
+  ctx.fillStyle='#ffe9a3';ctx.font='bold 34px Georgia';ctx.fillText('BELLDIVER',x,y);y+=30;
+  ctx.fillStyle='#9fd4ec';ctx.font='italic 17px Georgia';
+  ctx.fillText('Level '+(level+1)+' / 5 — '+LEVELS[level].name,x,y);y+=34;
+  // timer + water bar
+  const t=Math.max(0,Math.ceil(timeLeft)), mm=Math.floor(t/60), ss=('0'+(t%60)).slice(-2);
+  ctx.fillStyle=timeLeft<20?'#ff8a8a':'#e8f4f8';ctx.font='bold 40px Georgia';
+  ctx.fillText(mm+':'+ss,x,y+6);
+  ctx.font='16px Georgia';ctx.fillStyle='#9fd4ec';ctx.fillText('until the flood',x+118,y+6);y+=20;
+  const frac=clamp(timeLeft/LEVELS[level].time,0,1);
+  ctx.fillStyle='rgba(255,255,255,0.12)';roundRect(x,y,500,14,7);ctx.fill();
+  ctx.fillStyle=frac<0.2?'#ff6b6b':'#2ea6e0';roundRect(x,y,500*frac,14,7);ctx.fill();y+=44;
+  // bells / key / hearts
+  ctx.font='bold 22px Georgia';ctx.fillStyle='#e8f4f8';
+  const rung=bells.filter(b=>b.rung).length;
+  ctx.fillText('Bells  '+rung+' / 3',x,y);
+  for(let i=0;i<3;i++){ctx.fillStyle=i<rung?'#ffd76a':'rgba(255,255,255,0.22)';
+    ctx.beginPath();ctx.arc(x+150+i*34,y-8,11,Math.PI,0);ctx.lineTo(x+162+i*34,y+4);ctx.lineTo(x+138+i*34,y+4);ctx.closePath();ctx.fill()}
+  ctx.fillStyle=hasKey?'#ffd76a':'rgba(255,255,255,0.35)';
+  ctx.fillText(hasKey?'Key: held':'Key: —',x+290,y);y+=38;
+  ctx.fillStyle='#ff8a8a';ctx.font='26px Georgia';
+  ctx.fillText('♥'.repeat(Math.max(0,hp))+'♡'.repeat(Math.max(0,3-hp)),x,y);
+  ctx.fillStyle='#e8f4f8';ctx.font='bold 22px Georgia';
+  ctx.fillText('Steps '+steps,x+150,y);
+  ctx.fillText('Score '+score,x+320,y);y+=26;
+  if(torchTimer>0){ctx.fillStyle='#ffb347';ctx.font='17px Georgia';
+    ctx.fillText('Torch light: '+Math.ceil(torchTimer)+'s',x,y+8);y+=24}
+  y+=14;
+  drawMinimap(x,y);y+=252;
+  if(msgT>0&&state==='play'){
+    ctx.fillStyle='rgba(255,233,163,0.95)';ctx.font='italic 19px Georgia';
+    wrapText(msg,x,y,500,24);y+=56;
+  }
+  ctx.fillStyle='#7fb6cf';ctx.font='16px Georgia';
+  ctx.fillText('Arrows / WASD · swipe · tap a neighbour tile',x,H-96);
+  ctx.fillText('M mute · R restart level · Enter start',x,H-72);
+  drawDpad();
+}
+function wrapText(t,x,y,maxW,lh){
+  const words=t.split(' ');let line='';
+  for(const w of words){const test=line?line+' '+w:w;
+    if(ctx.measureText(test).width>maxW&&line){ctx.fillText(line,x,y);y+=lh;line=w}else line=test}
+  if(line)ctx.fillText(line,x,y);
+}
+function drawMinimap(x,y){
+  const S=238,cs=S/size;
+  ctx.fillStyle='#9fd4ec';ctx.font='bold 16px Georgia';ctx.textAlign='left';
+  ctx.fillText('MAP — fills as you explore',x,y-8);
+  ctx.fillStyle='#03101a';roundRect(x,y,S,S,8);ctx.fill();
+  ctx.strokeStyle='rgba(127,212,255,.4)';ctx.lineWidth=1.5;roundRect(x,y,S,S,8);ctx.stroke();
+  for(let yy=0;yy<size;yy++)for(let xx=0;xx<size;xx++){
+    if(!explored.has(key2(xx,yy)))continue;
+    ctx.fillStyle=maze[yy][xx]===1?'#2c5a78':'#123c55';
+    ctx.fillRect(x+xx*cs,y+yy*cs,cs+0.5,cs+0.5);
+  }
+  const dot=(gx,gy,color,r)=>{ctx.fillStyle=color;ctx.beginPath();
+    ctx.arc(x+(gx+0.5)*cs,y+(gy+0.5)*cs,r||4,0,7);ctx.fill()};
+  if(explored.has(key2(exitX,exitY)))dot(exitX,exitY,'#5fffc0',6);
+  for(const b of bells)if(explored.has(key2(b.x,b.y)))dot(b.x,b.y,b.rung?'#5fffc0':'#ffd76a',5);
+  if(!hasKey&&explored.has(key2(keyPos.x,keyPos.y)))dot(keyPos.x,keyPos.y,'#ffe9a3',4);
+  if(explored.has(key2(doorPos.x,doorPos.y))&&!doorOpen)dot(doorPos.x,doorPos.y,'#ff9d5c',4);
+  dot(px,py,'#ffffff',5);
+  ctx.fillStyle='#7fb6cf';ctx.font='15px Georgia';
+  ctx.fillText('● you   ● bell   ● exit   ● key   ● gate',x+S+18,y+30);
+  ctx.fillText('Ring 3 bells, take the key,',x+S+18,y+70);
+  ctx.fillText('open the gate, reach EXIT',x+S+18,y+94);
+  ctx.fillText('before the water tops out.',x+S+18,y+118);
+  ctx.fillText('Spikes cost a heart.',x+S+18,y+152);
+  ctx.fillText('Torches widen your light.',x+S+18,y+176);
+}
+const DPAD=[{dx:0,dy:-1,label:'▲',x:PX0+430,y:H-190},{dx:-1,dy:0,label:'◀',x:PX0+368,y:H-128},
+            {dx:1,dy:0,label:'▶',x:PX0+492,y:H-128},{dx:0,dy:1,label:'▼',x:PX0+430,y:H-66}];
+function drawDpad(){
+  for(const b of DPAD){
+    ctx.fillStyle='rgba(20,70,100,0.75)';roundRect(b.x-27,b.y-27,54,54,12);ctx.fill();
+    ctx.strokeStyle='rgba(127,212,255,.5)';ctx.lineWidth=1.5;roundRect(b.x-27,b.y-27,54,54,12);ctx.stroke();
+    ctx.fillStyle='#e8f4f8';ctx.font='24px Georgia';ctx.textAlign='center';
+    ctx.fillText(b.label,b.x,b.y+9);
+  }
+  ctx.textAlign='left';
+}
+function drawTitle(){
+  ctx.fillStyle='rgba(3,16,26,0.55)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe9a3';ctx.font='bold 92px Georgia';
+  ctx.fillText('BELLDIVER',W/2,238);
+  ctx.fillStyle='#9fd4ec';ctx.font='italic 30px Georgia';
+  ctx.fillText('The Flooded Bell Maze',W/2,288);
+  ctx.fillStyle='#e8f4f8';ctx.font='22px Georgia';
+  ctx.fillText('5 seeded mazes · ring 3 sunken bells · steal the brass key',W/2,352);
+  ctx.fillText('open the locked gate and reach the marked EXIT before the flood',W/2,386);
+  ctx.fillText('Fog of war hides the halls — your map fills as you explore.',W/2,420);
+  const pulse=0.65+0.35*Math.sin(animT*3);
+  ctx.fillStyle='rgba(95,255,192,'+pulse+')';ctx.font='bold 30px Georgia';
+  ctx.fillText('Press ENTER or tap to dive',W/2,500);
+  ctx.fillStyle='#7fb6cf';ctx.font='18px Georgia';
+  ctx.fillText('Arrows / WASD · swipe · d-pad · tap neighbour tile · M mute',W/2,548);
+  ctx.textAlign='left';
+}
+function drawBanner(title,sub,hint){
+  ctx.fillStyle='rgba(3,16,26,0.62)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe9a3';ctx.font='bold 72px Georgia';ctx.fillText(title,W/2,300);
+  ctx.fillStyle='#e8f4f8';ctx.font='26px Georgia';ctx.fillText(sub,W/2,362);
+  const pulse=0.65+0.35*Math.sin(animT*3);
+  ctx.fillStyle='rgba(95,255,192,'+pulse+')';ctx.font='bold 26px Georgia';
+  ctx.fillText(hint,W/2,440);
+  ctx.textAlign='left';
+}
+
+/* ---------- input ---------- */
+function advance(){
+  if(state==='title'||state==='gameover'||state==='victory')startRun();
+  else if(state==='levelwin'){level++;loadLevel(level,BASE_SEED);state='play'}
+}
+document.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k==='arrowup'||k==='w'){tryMove(0,-1);e.preventDefault()}
+  else if(k==='arrowdown'||k==='s'){tryMove(0,1);e.preventDefault()}
+  else if(k==='arrowleft'||k==='a'){tryMove(-1,0);e.preventDefault()}
+  else if(k==='arrowright'||k==='d'){tryMove(1,0);e.preventDefault()}
+  else if(k==='enter'||k===' '){advance();e.preventDefault()}
+  else if(k==='m'){muted=!muted;say(muted?'Sound off':'Sound on')}
+  else if(k==='r'&&state==='play'){loadLevel(level,BASE_SEED);say('Level restarted.')}
+});
+function toGame(e){
+  const r=cv.getBoundingClientRect();
+  const t=e.touches?e.touches[0]:e;
+  return {x:(t.clientX-r.left)*W/r.width,y:(t.clientY-r.top)*H/r.height};
+}
+let touchStart=null;
+cv.addEventListener('touchstart',e=>{touchStart=toGame(e);e.preventDefault()},{passive:false});
+cv.addEventListener('touchend',e=>{
+  e.preventDefault(); if(!touchStart)return;
+  const t=e.changedTouches[0],r=cv.getBoundingClientRect();
+  const end={x:(t.clientX-r.left)*W/r.width,y:(t.clientY-r.top)*H/r.height};
+  handleTapSwipe(touchStart,end); touchStart=null;
+},{passive:false});
+cv.addEventListener('mousedown',e=>{touchStart=toGame(e)});
+cv.addEventListener('mouseup',e=>{if(touchStart){handleTapSwipe(touchStart,toGame(e));touchStart=null}});
+function handleTapSwipe(a,b){
+  if(state!=='play'){advance();return}
+  const dx=b.x-a.x, dy=b.y-a.y;
+  if(Math.hypot(dx,dy)>36){
+    if(Math.abs(dx)>Math.abs(dy))tryMove(dx>0?1:-1,0);else tryMove(0,dy>0?1:-1);
+    return;
+  }
+  for(const btn of DPAD) if(Math.abs(b.x-btn.x)<34&&Math.abs(b.y-btn.y)<34){tryMove(btn.dx,btn.dy);return}
+  const cs=cellSize(), gx=Math.floor((b.x-MX)/cs), gy=Math.floor((b.y-MY)/cs);
+  if(Math.abs(gx-px)+Math.abs(gy-py)===1)tryMove(gx-px,gy-py);
+}
+function fit(){
+  const s=Math.min(innerWidth/W,innerHeight/H);
+  cv.style.width=(W*s)+'px'; cv.style.height=(H*s)+'px';
+}
+addEventListener('resize',fit); fit();
+
+/* ---------- deterministic screenshot states ---------- */
+loadLevel(0,BASE_SEED);
+if(SHOT==='start'){ state='title';
+  // reveal most of the maze behind the title so the shot shows the maze itself
+  for(let y=0;y<size;y++)for(let x=0;x<size;x++)explored.add(key2(x,y));
+}else if(SHOT==='play'){
+  state='play';
+  // walk the solution path partway: real explored fog + filling minimap
+  const {prev}=bfs(maze,1,1,null);
+  const sol=pathTo(prev,1,1,exitX,exitY);
+  const stop=Math.floor(sol.length*0.55);
+  for(let i=0;i<=stop;i++){px=sol[i][0];py=sol[i][1];steps++;reveal()}
+  rx=px;ry=py;
+  bells[0].rung=true;bellsTotal=1;score=350;timeLeft=LEVELS[0].time*0.68;
+  say('Bell rung! 2 to go. The map fills as you explore.');
+}else if(SHOT==='end'){
+  state='victory'; level=4; loadLevel(4,BASE_SEED);
+  for(let y=0;y<size;y++)for(let x=0;x<size;x++)explored.add(key2(x,y));
+  bells.forEach(b=>b.rung=true); hasKey=true; doorOpen=true;
+  px=exitX;py=exitY;rx=px;ry=py;steps=412;totalSteps=1876;totalTime=486;score=6425;bellsTotal=15;
+  timeLeft=LEVELS[4].time*0.4;
+}
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
